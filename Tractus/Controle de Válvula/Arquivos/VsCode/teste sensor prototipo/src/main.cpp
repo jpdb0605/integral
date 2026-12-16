@@ -10,9 +10,8 @@ const uint8_t PIN_POT         = A1;  // A1 - Potenciômetro de setpoint (0-5V)
 
 // ============================================================================
 // PARÂMETROS DE CALIBRAÇÃO E CONTROLE
-// ============================================================================
-// Se usar apenas 1 NPN (inversor), mude para true. Com par NPN+PNP, mantenha false.
-const bool INVERT_PWM = false;
+// Par de Transistores NPN - PNP
+const bool INVERT_PWM = false; // Se for somente o NPN, tem que inverter o PWM para funcionar
 
 // Fator K do sensor de vazão: Freq (Hz) = K * Q (L/min)
 // YF-S201 típico = 7.5 | YF-B1 típico = 11.0 (ajuste conforme o seu modelo)
