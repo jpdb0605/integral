@@ -1,141 +1,53 @@
 #include <Arduino.h>
 
-// --- PINOS (Arduino Nano ATmega328P) ---
-const int PINO_PRESSAO = A6;      // Sensor de pressao 4-20mA (shunt 148.5R)
-const int PINO_SETPOINT_POT = A2; // Potenciometro para ajuste do setpoint de fluxo (0-5V)
-const int PINO_FLUXO = 2;         // Sensor YF-S201 (D2 = INT0 para interrupcao)
-const int PINO_VALVULA_PWM = 3;   // Saida PWM (D3) -> Filtro RC -> Amp-Op -> 0-10V
+// ============================================================================
+// MAPA DE PINOS - ARDUINO NANO (BANCADA)
+// ============================================================================
+const uint8_t PIN_FLOW_SENSOR = 2;   // D2 (INT0) - Pulso do sensor de vazão (5V)
+const uint8_t PIN_VALVE_PWM   = 11;  // D11 (Timer2) - PWM para estágio NPN+PNP (0-10V)
+const uint8_t PIN_PRESSURE    = A0;  // A0 - Shunt 150 ohm (4-20 mA -> 0.6V a 3.0V)
+const uint8_t PIN_POT         = A1;  // A1 - Potenciômetro de setpoint (0-5V)
 
-// --- CALIBRAÇÃO DE HARDWARE ---
-const float TENSAO_REF = 4.76;       // Valor medido no pino 5V do Nano com multímetro
-const float RESISTOR_SHUNT = 148.5;  // Valor medido no resistor shunt de 150 Ohm
-const int RESOLUCAO_ADC = 1023;
+// ============================================================================
+// PARÂMETROS DE CALIBRAÇÃO E CONTROLE
+// ============================================================================
+// Se usar apenas 1 NPN (inversor), mude para true. Com par NPN+PNP, mantenha false.
+const bool INVERT_PWM = false;
 
-// --- ESCALA DO SENSOR DE PRESSÃO (0 a 10 bar) ---
-const float CORRENTE_MIN = 3.93;     // Offset de zero calibrado - valor definido empiricamente
-const float CORRENTE_MAX = 20.00;
-const float PRESSAO_MIN = 0.0;
-const float PRESSAO_MAX = 10.0;
+// Fator K do sensor de vazão: Freq (Hz) = K * Q (L/min)
+// YF-S201 típico = 7.5 | YF-B1 típico = 11.0 (ajuste conforme o seu modelo)
+const float FLOW_K_FACTOR = 7.5f;
 
-// --- CONFIGURAÇÃO DO SENSOR DE FLUXO (YF-S201) ---
-// Formula padrao YF-S201: Frequencia (Hz) = 7.5 * Vazao (L/min)
-const float FATOR_K_FLUXO = 7.5;
-volatile unsigned long pulsosFluxo = 0;
+// Faixa do transdutor de pressão 4-20 mA (ajuste se não for 0 a 10 bar)
+const float PRESSURE_MIN_BAR = 0.0f;
+const float PRESSURE_MAX_BAR = 10.0f;
+const float SHUNT_RESISTOR   = 150.0f; // Ohms
+const float ADC_VREF         = 5.0f;   // Tensão de referência do Arduino Nano (5V)
 
-// --- ESCALA DO SETPOINT DE FLUXO VIA POTENCIÔMETRO ---
-const float FLUXO_SP_MIN = 0.0;   // Vazao minima no inicio do curso (L/min)
-const float FLUXO_SP_MAX = 20.0;  // Vazao maxima no fim do curso (L/min) - ajuste conforme sua linha
-const float PRESSAO_MAX_SEGURANCA = 8.5; // Limite de seguranca (bar) para cortar a valvula
+// Vazão máxima desejada quando o potenciômetro estiver em 100% (L/min)
+const float MAX_SETPOINT_LPM = 15.0f;
 
-// Ganhos do controlador PI (ajuste fino na bancada)
-float Kp = 18.0;
-float Ki = 10.0;
+// Intervalo de atualização de cálculo e telemetria (ms)
+const unsigned long SAMPLE_INTERVAL_MS = 500;
 
-float integral = 0.0;
-unsigned long ultimoTempo = 0;
+// ============================================================================
+// VARIÁVEIS GLOBAIS
+// ============================================================================
+volatile uint32_t pulseCount = 0;
+unsigned long lastSampleTime = 0;
 
-// Rotina de interrupcao: conta cada pulso do YF-S201 em segundo plano
-void contarPulso() {
-  pulsosFluxo++;
+// Rotina de interrupção (ISR) para contar cada pulso do sensor de vazão
+void IRAM_ATTR_COMPAT() {
+  pulseCount++;
 }
 
-// Le o potenciometro com media simples para evitar oscilacao no setpoint
-float lerSetpointFluxo() {
-  long soma = 0;
-  for (int i = 0; i < 15; i++) {
-    soma += analogRead(PINO_SETPOINT_POT);
-    delayMicroseconds(100);
-  }
-  float adcMedio = soma / 15.0;
-  return (adcMedio / RESOLUCAO_ADC) * (FLUXO_SP_MAX - FLUXO_SP_MIN) + FLUXO_SP_MIN;
-}
-
+// ============================================================================
+// CONFIGURAÇÃO INICIAL
+// ============================================================================
 void setup() {
   Serial.begin(115200);
-  pinMode(PINO_PRESSAO, INPUT);
-  pinMode(PINO_SETPOINT_POT, INPUT);
-  pinMode(PINO_FLUXO, INPUT_PULLUP); // Pull-up interno estabiliza o sinal Hall do YF-S201
-  pinMode(PINO_VALVULA_PWM, OUTPUT);
 
-  analogWrite(PINO_VALVULA_PWM, 0); // Inicia com valvula fechada (0V)
-  attachInterrupt(digitalPinToInterrupt(PINO_FLUXO), contarPulso, RISING);
+  pinMode(PIN_FLOW_SENSOR, INPUT_PULLUP);
+  pinMode(PIN_VALVE_PWM, OUTPUT);
 
-  ultimoTempo = millis();
-  Serial.println("=== Controle de Fluxo (Setpoint Potenciometro) + Pressao ===");
-}
-
-void loop() {
-  unsigned long agora = millis();
-  float dt = (agora - ultimoTempo) / 1000.0;
-
-  // Executa a leitura e o controle a cada 250 ms (4 Hz)
-  if (dt >= 0.25) {
-    ultimoTempo = agora;
-
-    // 1. LEITURA DE FLUXO (Captura atomica dos pulsos)
-    noInterrupts();
-    unsigned long pulsos = pulsosFluxo;
-    pulsosFluxo = 0;
-    interrupts();
-
-    float frequencia_Hz = pulsos / dt;
-    float vazao_Lmin = frequencia_Hz / FATOR_K_FLUXO;
-
-    // 2. LEITURA DO SETPOINT NO POTENCIÔMETRO
-    float setpointFluxo_Lmin = lerSetpointFluxo();
-
-    // 3. LEITURA DE PRESSÃO
-    long somaADC = 0;
-    for (int i = 0; i < 30; i++) {
-      somaADC += analogRead(PINO_PRESSAO);
-      delayMicroseconds(200);
-    }
-    float adcMedio = somaADC / 30.0;
-    float tensao = (adcMedio / RESOLUCAO_ADC) * TENSAO_REF;
-    float corrente_mA = (tensao / RESISTOR_SHUNT) * 1000.0;
-
-    bool falhaSensorPressao = (corrente_mA < 3.5);
-    float pressao_bar = 0.0;
-
-    if (!falhaSensorPressao) {
-      pressao_bar = (corrente_mA - CORRENTE_MIN) * (PRESSAO_MAX - PRESSAO_MIN) / (CORRENTE_MAX - CORRENTE_MIN) + PRESSAO_MIN;
-      if (pressao_bar < 0.0) pressao_bar = 0.0;
-    }
-
-    // 4. CONTROLE DA VÁLVULA PELO FLUXO + INTERTRAVAMENTO DE PRESSÃO
-    int pwmSaida = 0;
-
-    if (falhaSensorPressao || pressao_bar >= PRESSAO_MAX_SEGURANCA || setpointFluxo_Lmin < 0.1) {
-      // Fecha totalmente se houver falha, sobrepressao ou potenciometro zerado
-      pwmSaida = 0;
-      integral = 0.0;
-    } else {
-      float erroFluxo = setpointFluxo_Lmin - vazao_Lmin;
-
-      integral += erroFluxo * dt;
-      integral = constrain(integral, 0.0, 255.0 / Ki); // Anti-windup
-
-      float saidaPI = (Kp * erroFluxo) + (Ki * integral);
-      pwmSaida = constrain((int)saidaPI, 0, 255);
-    }
-
-    analogWrite(PINO_VALVULA_PWM, pwmSaida);
-
-    // 5. TELEMETRIA NO MONITOR SERIAL
-    Serial.print("SP Fluxo: ");
-    Serial.print(setpointFluxo_Lmin, 2);
-    Serial.print(" L/min | Fluxo: ");
-    Serial.print(vazao_Lmin, 2);
-    Serial.print(" L/min | Pressao: ");
-
-    if (falhaSensorPressao) {
-      Serial.print("ERRO (<3.5mA)");
-    } else {
-      Serial.print(pressao_bar, 2);
-      Serial.print(" bar");
-    }
-
-    Serial.print(" | PWM Valvula: ");
-    Serial.println(pwmSaida);
-  }
-}
+  // Aumenta a frequência PWM do pino D11 (Timer2
